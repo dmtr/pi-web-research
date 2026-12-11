@@ -1,0 +1,45 @@
+{
+	"name": "pi-web-research",
+	"version": "0.1.0",
+	"description": "Deep research tool for Pi that runs in-process: plans subtopics, searches and fetches pages through pi-web-access's provider stack, and writes a cited report using the session's own model.",
+	"keywords": [
+		"pi-package",
+		"pi-extension",
+		"web-search",
+		"research",
+		"citations"
+	],
+	"type": "module",
+	"license": "MIT",
+	"files": [
+		"src/",
+		"README.md",
+		"LICENSE"
+	],
+	"pi": {
+		"extensions": [
+			"./src/index.ts"
+		]
+	},
+	"scripts": {
+		"typecheck": "tsc --noEmit",
+		"test": "node --import jiti/register --test \"test/*.test.ts\""
+	},
+	"dependencies": {
+		"pi-web-access": "0.48.0"
+	},
+	"devDependencies": {
+		"@types/node": "*",
+		"@types/turndown": "^5.0.6",
+		"jiti": "*",
+		"typescript": "*"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-tui": "*"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	}
+}

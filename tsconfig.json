@@ -1,0 +1,25 @@
+{
+	"compilerOptions": {
+		"target": "ES2022",
+		"module": "preserve",
+		"moduleResolution": "bundler",
+		"allowImportingTsExtensions": true,
+		"noEmit": true,
+		"strict": true,
+		"skipLibCheck": true,
+		"noUncheckedIndexedAccess": false,
+		"types": ["node"],
+		// Host-provided packages are pinned to the pi install this extension runs
+		// under, so typecheck matches runtime. Update these paths when pi moves.
+		"paths": {
+			"@earendil-works/pi-coding-agent": ["/Users/dmtr/.nvm/versions/node/v24.22.3/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"],
+			"@earendil-works/pi-ai": ["/Users/dmtr/.nvm/versions/node/v24.22.3/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-ai/dist/index.d.ts"],
+			"@earendil-works/pi-ai/compat": ["/Users/dmtr/.nvm/versions/node/v24.22.3/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-ai/dist/compat.d.ts"],
+			"@earendil-works/pi-agent-core": ["/Users/dmtr/.nvm/versions/node/v24.22.3/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-agent-core/dist/index.d.ts"],
+			"@earendil-works/pi-tui": ["/Users/dmtr/.nvm/versions/node/v24.22.3/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-tui/dist/index.d.ts"],
+			"typebox": ["/Users/dmtr/.nvm/versions/node/v24.22.3/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/typebox/build/index.d.mts"],
+			"@earendil-works/pi-schema": ["/Users/dmtr/.nvm/versions/node/v24.22.3/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-schema/dist/index.d.ts"]
+		}
+	},
+	"include": ["src", "test", "node_modules/pi-web-access/promise-try.d.ts"]
+}
