@@ -3,6 +3,7 @@
 // research can be re-read or searched offline later.
 
 import { mkdirSync, appendFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ResearchResult } from "./pipeline.ts";
@@ -26,7 +27,9 @@ export interface SavedRun {
 /** Save a run; returns the JSON file path. Throws on filesystem errors. */
 export function saveRun(result: ResearchResult, dir: string = runsDir()): string {
 	mkdirSync(dir, { recursive: true });
-	const id = new Date().toISOString().replace(/[:.]/g, "-");
+	// Millisecond timestamps alone collide across concurrent pi processes;
+	// a random suffix keeps the ID collision-resistant.
+	const id = `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(4).toString("hex")}`;
 	const record: SavedRun = {
 		id,
 		savedAt: new Date().toISOString(),

@@ -23,7 +23,7 @@ export interface LlmContext {
 				signal?: AbortSignal;
 				reasoning?: ThinkingLevel;
 			},
-		): { result(): Promise<{ stopReason: string; content: Array<{ type: string; text?: string }> }> };
+		): { result(): Promise<{ stopReason: string; errorMessage?: string; content: Array<{ type: string; text?: string }> }> };
 	};
 }
 
@@ -48,61 +48,131 @@ export function resolveModel(ctx: LlmContext, override?: string): Model<any> {
 	return ctx.model;
 }
 
-/** One text-in/text-out completion. Throws on abort or empty responses. */
+/** Stop reasons that mean the model finished its reply normally. Anything
+ * else (length, error, content_filter, unknown) is a failed completion, not
+ * a report the caller can trust. */
+const SUCCESS_STOP_REASONS = new Set(["stop", "end_turn", "stop_sequence", "natural_stop"]);
+
+const DEFAULT_DEADLINE_MS = 300_000;
+
+export interface CompleteOptions {
+	signal?: AbortSignal;
+	system?: string;
+	/** Per-call wall-clock deadline in ms. Default 5 minutes. */
+	deadlineMs?: number;
+}
+
+/** One text-in/text-out completion. Throws on abort, deadline, empty output,
+ * and non-successful stop reasons (with the provider's diagnostic). */
 export async function completeText(
 	ctx: LlmContext,
 	model: Model<any>,
 	prompt: string,
-	options: { signal?: AbortSignal; system?: string; maxOutputTokens?: number } = {},
+	options: CompleteOptions = {},
 ): Promise<string> {
+	if (options.signal?.aborted) throw new Error("Aborted");
+
 	const messages: Message[] = [];
 	if (options.system) {
 		messages.push({ role: "system", content: [{ type: "text", text: options.system }], timestamp: Date.now() });
 	}
 	messages.push({ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() });
 
-	const response = await ctx.modelRegistry
-		.streamSimple(model, { messages }, { cacheRetention: "none", signal: options.signal })
-		.result();
-
-	if (options.signal?.aborted) throw new Error("Aborted");
-	if (response.stopReason === "aborted") throw new Error("Aborted");
-
-	const text = (Array.isArray(response.content) ? response.content : [])
-		.filter(part => part.type === "text" && typeof part.text === "string")
-		.map(part => part.text!)
-		.join("")
-		.trim();
-
-	if (!text) {
-		throw new Error(`Model returned no text (stop reason: ${response.stopReason}).`);
+	// Compose the caller's signal with a per-call deadline so a hung request
+	// cannot stall a research run indefinitely.
+	const deadlineController = new AbortController();
+	const deadlineTimer = setTimeout(() => deadlineController.abort(), options.deadlineMs ?? DEFAULT_DEADLINE_MS);
+	let composedSignal = deadlineController.signal;
+	if (options.signal) {
+		composedSignal = AbortSignal.any?.([options.signal, deadlineController.signal]) ?? deadlineController.signal;
 	}
-	return text;
+
+	try {
+		const response = await ctx.modelRegistry
+			.streamSimple(model, { messages }, { cacheRetention: "none", signal: composedSignal })
+			.result();
+
+		if (options.signal?.aborted) throw new Error("Aborted");
+		if (deadlineController.signal.aborted && !options.signal?.aborted) {
+			throw new Error(`Model call exceeded ${options.deadlineMs ?? DEFAULT_DEADLINE_MS}ms deadline`);
+		}
+		if (response.stopReason === "aborted") throw new Error("Aborted");
+		if (!SUCCESS_STOP_REASONS.has(response.stopReason)) {
+			throw new Error(
+				`Model call finished with stop reason "${response.stopReason}"` +
+					(response.errorMessage ? `: ${response.errorMessage}` : " (no text was produced)") +
+					`; the result is not trustworthy, refusing to use it.`,
+			);
+		}
+
+		const text = (Array.isArray(response.content) ? response.content : [])
+			.filter(part => part.type === "text" && typeof part.text === "string")
+			.map(part => part.text!)
+			.join("")
+			.trim();
+
+		if (!text) {
+			throw new Error(`Model returned no text (stop reason: ${response.stopReason}).`);
+		}
+		return text;
+	} finally {
+		clearTimeout(deadlineTimer);
+	}
 }
 
-/** Extract the first JSON value from a model reply. Tolerates code fences,
- * prose preambles, and trailing commentary. Throws when nothing parses. */
+/** Extract the first complete JSON value from a model reply. Tolerates code
+ * fences and prose around the JSON, but will not span garbage: the first
+ * opener is matched to its own closing bracket with nesting counted, so a
+ * valid object followed by a brace-bearing aside still parses. Throws when
+ * nothing parses. */
 export function parseJson<T>(raw: string): T {
-	const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
 	const candidates: string[] = [];
+	const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
 	if (fenced) candidates.push(fenced[1]);
 	candidates.push(raw);
 
 	for (const candidate of candidates) {
 		const trimmed = candidate.trim();
-		const start = Math.min(
-			...[trimmed.indexOf("{"), trimmed.indexOf("[")].filter(i => i !== -1).concat([Infinity]),
-		);
-		if (start === Infinity) continue;
-		const open = trimmed[start];
-		const close = open === "{" ? "}" : "]";
-		const end = trimmed.lastIndexOf(close);
-		if (end <= start) continue;
+		// Whole reply is the JSON: cheapest and most common case.
 		try {
-			return JSON.parse(trimmed.slice(start, end + 1)) as T;
+			return JSON.parse(trimmed) as T;
 		} catch {
-			// try next candidate
+			// fall through to extraction
+		}
+		const extracted = extractFirstJsonValue(trimmed);
+		if (extracted !== undefined) {
+			try {
+				return JSON.parse(extracted) as T;
+			} catch {
+				// try next candidate
+			}
 		}
 	}
 	throw new Error("Could not parse JSON from model reply");
+}
+
+/** First complete top-level JSON value in `text`, or undefined. */
+function extractFirstJsonValue(text: string): string | undefined {
+	const openIndex = text.search(/[{[]/);
+	if (openIndex === -1) return undefined;
+	const open = text[openIndex];
+	const close = open === "{" ? "}" : "]";
+	let depth = 0;
+	let inString = false;
+	let escaped = false;
+	for (let i = openIndex; i < text.length; i++) {
+		const ch = text[i];
+		if (inString) {
+			if (escaped) escaped = false;
+			else if (ch === "\\") escaped = true;
+			else if (ch === '"') inString = false;
+			continue;
+		}
+		if (ch === '"') inString = true;
+		else if (ch === open) depth++;
+		else if (ch === close && --depth === 0) {
+			return text.slice(openIndex, i + 1);
+		}
+	}
+	return undefined;
 }
