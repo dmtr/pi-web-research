@@ -87,10 +87,26 @@ export async function completeText(
 		composedSignal = AbortSignal.any?.([options.signal, deadlineController.signal]) ?? deadlineController.signal;
 	}
 
+	// Some providers ignore the abort signal; race the completion against the
+	// composed signal so a hung request still fails fast on deadline/cancel.
+	let raceSettled = false;
+	const completionPromise = ctx.modelRegistry
+		.streamSimple(model, { messages }, { cacheRetention: "none", signal: composedSignal })
+		.result();
+	const failFast = new Promise<never>((_, reject) => {
+		const onAbort = () => {
+			if (raceSettled) return;
+			const message = options.signal?.aborted
+				? "Aborted"
+				: `Model call exceeded ${options.deadlineMs ?? DEFAULT_DEADLINE_MS}ms deadline`;
+			reject(new Error(message));
+		};
+		composedSignal.addEventListener("abort", onAbort, { once: true });
+	});
+
 	try {
-		const response = await ctx.modelRegistry
-			.streamSimple(model, { messages }, { cacheRetention: "none", signal: composedSignal })
-			.result();
+		const response = await Promise.race([completionPromise, failFast]);
+		raceSettled = true;
 
 		if (options.signal?.aborted) throw new Error("Aborted");
 		if (deadlineController.signal.aborted && !options.signal?.aborted) {
@@ -116,7 +132,11 @@ export async function completeText(
 		}
 		return text;
 	} finally {
+		raceSettled = true;
 		clearTimeout(deadlineTimer);
+		// If the race was lost, the completion may reject later; do not let it
+		// surface as an unhandled rejection after we already threw.
+		completionPromise.catch(() => {});
 	}
 }
 

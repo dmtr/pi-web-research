@@ -380,6 +380,75 @@ test("instant run: one search, one draft, no fact-check", async () => {
 	assert.match(result.report, /## Sources/);
 });
 
+test("zero-passage fact-check yields unverifiable, not a verdict from formatted emptiness", async () => {
+	const core = stubCore(HITS, {
+		"https://example.com/a": "a",
+		"https://example.com/b": "b",
+		"https://example.com/c": "c",
+	}, {
+		sourceCheck: () => ({
+			content: [{ type: "text", text: "Source check for the claim; no passages were found." }],
+			details: { passageCount: 0 },
+			// deliberately NOT an error result, with nonempty formatted text
+		}),
+	});
+	const ctx = scriptedContext([
+		'{"subtopics":[{"topic":"t","queries":["q"]}]}',
+		"Draft [1].",
+		'{"claims":["Claim A"]}',
+	]);
+	const result = await runResearch(
+		{ question: "Q?", mode: "quick", factCheck: "on", followUps: "off" },
+		ctx,
+		undefined,
+		() => {},
+		core,
+	);
+	assert.equal(result.factChecks[0].verdict, "unverifiable");
+	// no verdict prompt was needed — nothing to judge
+	assert.ok(!ctx.prompts.some(p => p.includes("PASSAGES:")), "no verdict call without passages");
+});
+
+test("a failed gap rewrite keeps the previous draft and does not commit the new pages", async () => {
+	const gapHits: Hit[] = [{ title: "Delta (new)", url: "https://example.com/d", snippet: "" }];
+	const core = stubCore(HITS, {
+		"https://example.com/a": "content of a",
+		"https://example.com/b": "content of b",
+		"https://example.com/c": "content of c",
+		"https://example.com/d": "content of d",
+	}, {
+		webSearch: params => {
+			const queries = (params as { queries?: string[] }).queries ?? [];
+			const isGap = !queries.includes("q1");
+			const results = isGap ? gapHits : HITS;
+			return {
+				content: [{ type: "text", text: "searched" }],
+				details: {},
+				structuredContent: { queries: queries.map(query => ({ query, answer: "", error: null, results })) },
+			};
+		},
+	});
+	// The scripted model has no reply for the gap rewrite, so the rewrite
+	// throws — the run must keep the draft, drop the staged pages, and note it.
+	const ctx = scriptedContext([
+		'{"subtopics":[{"topic":"t","queries":["q1"]}]}',
+		"Good draft [1].",
+		'{"queries":["gap query"]}',
+	]);
+	const result = await runResearch(
+		{ question: "Q?", mode: "standard", factCheck: "off" },
+		ctx,
+		undefined,
+		() => {},
+		core,
+	);
+	assert.equal(result.meta.pagesFetched, 3, "staged gap pages not committed");
+	assert.equal(result.meta.rounds, 1);
+	assert.match(result.report, /Good draft \[1\]/);
+	assert.ok(result.notes.some(n => n.includes("Follow-up rewrite failed")), "failure noted");
+	assert.ok(!result.sources.some(s => s.url.includes("example.com/d")), "new page not in sources");
+});
+
 test("abort propagates", async () => {
 	const controller = new AbortController();
 	controller.abort();

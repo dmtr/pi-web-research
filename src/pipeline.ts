@@ -225,23 +225,46 @@ export async function runResearch(
 	}
 	if (ranked.length === 0) throw new Error("Search returned no results");
 
-	// 3. Fetch top pages: canonical-URL dedupe, domain-enforced, capped at
-	// maxPages across the whole run (gap rounds draw from the same budget).
-	const canonicalToOriginal = new Map<string, string>();
+	// 3. Fetch top pages: canonical-URL dedupe (the key is for identity only —
+	// the original URL is fetched, since /page and /page/ can differ),
+	// domain-enforced, capped at maxPages *distinct attempts* across the whole
+	// run so failing fetches still consume budget.
 	const pages: FetchedPage[] = [];
-	const pageKeys = new Set<string>();
-	const selectInto = (list: Array<{ title: string; url: string }>): Array<{ title: string; url: string }> => {
+	const attempted = new Set<string>();
+	const selectInto = (
+		list: Array<{ title: string; url: string }>,
+		max?: number,
+	): Array<{ title: string; url: string }> => {
 		const chosen: Array<{ title: string; url: string }> = [];
+		const limit = Math.min(max ?? maxPages, maxPages - attempted.size);
 		for (const hit of list) {
-			if (pages.length + chosen.length >= maxPages) break;
+			if (chosen.length >= limit) break;
 			const canonical = canonicalUrl(hit.url);
-			if (!canonical || pageKeys.has(canonical)) continue;
-			if (!domainAllowed(canonical, params.domains)) continue;
-			pageKeys.add(canonical);
-			canonicalToOriginal.set(canonical, hit.url);
-			chosen.push({ title: hit.title, url: canonical });
+			if (!canonical || attempted.has(canonical)) continue;
+			if (!domainAllowed(hit.url, params.domains)) continue;
+			attempted.add(canonical);
+			chosen.push({ title: hit.title, url: hit.url });
 		}
 		return chosen;
+	};
+	const absorbFetched = (fetched: FetchStructured | undefined, expected: Array<{ title: string; url: string }>): { added: FetchedPage[]; failed: number } => {
+		const added: FetchedPage[] = [];
+		let failed = 0;
+		for (const u of fetched?.urls ?? []) {
+			// A redirect may land outside the domain filter; enforce on the
+			// URL the fetch actually reports as the page's address too.
+			if (!domainAllowed(u.url, params.domains)) {
+				failed++;
+				continue;
+			}
+			if (u.error || !u.content?.trim()) {
+				failed++;
+				continue;
+			}
+			const title = u.title?.trim() || expected.find(p => p.url === u.url)?.title || u.url;
+			added.push({ title, url: u.url, content: u.content.slice(0, PAGE_CONTENT_CHARS) });
+		}
+		return { added, failed };
 	};
 
 	const toFetch = selectInto(ranked);
@@ -254,10 +277,12 @@ export async function runResearch(
 	const fetch = fetchResult.structuredContent as FetchStructured | undefined;
 	let failed = 0;
 	for (const u of fetch?.urls ?? []) {
-		const key = canonicalToOriginal.get(u.url) ? u.url : canonicalUrl(u.url);
+		if (!domainAllowed(u.url, params.domains)) {
+			failed++;
+			continue;
+		}
 		if (u.error || !u.content?.trim()) {
 			failed++;
-			pageKeys.delete(key ?? u.url);
 			continue;
 		}
 		const title = u.title?.trim() || toFetch.find(p => p.url === u.url)?.title || u.url;
@@ -282,7 +307,7 @@ export async function runResearch(
 				break;
 			}
 			if (gaps.length === 0) break;
-			if (pages.length >= maxPages) break;
+			if (attempted.size >= maxPages) break;
 
 			progress(`Follow-up round ${round + 1}: ${gaps.join(", ")}`);
 			const gapResult = await core.webSearch(
@@ -301,25 +326,32 @@ export async function runResearch(
 					gapHits.push({ title: r.title, url: r.url });
 				}
 			}
-			const gapToFetch = selectInto(gapHits);
+			const gapToFetch = selectInto(gapHits, 3);
 			if (gapToFetch.length === 0) continue;
 
 			const gapFetch = await core.fetchContent({ urls: gapToFetch.map(p => p.url), mode: "readable" }, signal);
 			if (signal?.aborted) throw new Error("Aborted");
-			const gapPages = gapFetch.structuredContent as FetchStructured | undefined;
-			for (const u of gapPages?.urls ?? []) {
-				if (u.error || !u.content?.trim()) {
-					failed++;
-					continue;
-				}
-				pages.push({
-					title: u.title?.trim() || u.url,
-					url: u.url,
-					content: u.content.slice(0, PAGE_CONTENT_CHARS),
-				});
+			const { added: newPages, failed: gapFailed } = absorbFetched(
+				gapFetch.structuredContent as FetchStructured | undefined,
+				gapToFetch,
+			);
+			failed += gapFailed;
+			// No new readable evidence: a rewrite with nothing new to merge is
+			// a wasted model call that can only degrade the draft.
+			if (newPages.length === 0) continue;
+
+			// Stage the new pages: they are committed to `pages` (and thus to
+			// the source list) only if the rewrite that cites them succeeds.
+			const combinedPages = [...pages, ...newPages];
+			try {
+				report = await synthesize(ctx, model, params.question, combinedPages, topics, { signal, previousDraft: report });
+				pages.push(...newPages);
+				rounds++;
+			} catch (err) {
+				if (signal?.aborted) throw new Error("Aborted");
+				notes.push(`Follow-up rewrite failed (${err instanceof Error ? err.message : String(err)}); kept the previous draft.`);
+				break;
 			}
-			report = await synthesize(ctx, model, params.question, pages, topics, { signal, previousDraft: report });
-			rounds++;
 		}
 	}
 
@@ -428,9 +460,8 @@ ${report.slice(0, 20_000)}
 Reply with ONLY this JSON, no prose:
 {"queries":["..."]}`;
 	const parsed = parseJson<{ queries?: unknown }>(await completeText(ctx, model, prompt, { signal: options.signal }));
-	return Array.isArray(parsed.queries)
-		? parsed.queries.filter(q => typeof q === "string" && q.trim()).map(q => (q as string).trim()).slice(0, 2)
-		: [];
+	if (!Array.isArray(parsed.queries)) throw new Error("reply had no queries array");
+	return parsed.queries.filter(q => typeof q === "string" && q.trim()).map(q => (q as string).trim()).slice(0, 2);
 }
 
 const VERDICTS = new Set(["supported", "contradicted", "unverifiable"]);
@@ -455,9 +486,11 @@ ${report.slice(0, 20_000)}
 Reply with ONLY this JSON, no prose:
 {"claims":["..."]}`;
 		const parsed = parseJson<{ claims?: unknown }>(await completeText(ctx, model, extractPrompt, { signal: options.signal }));
-		claims = Array.isArray(parsed.claims)
-			? parsed.claims.filter(c => typeof c === "string" && c.trim()).map(c => (c as string).trim()).slice(0, maxClaims)
-			: [];
+		if (!Array.isArray(parsed.claims)) throw new Error("reply had no claims array");
+		claims = parsed.claims
+			.filter(c => typeof c === "string" && c.trim())
+			.map(c => (c as string).trim())
+			.slice(0, maxClaims);
 	} catch (err) {
 		if (options.signal?.aborted) throw new Error("Aborted");
 		options.notes.push(`Claim extraction failed (${err instanceof Error ? err.message : String(err)}); skipped fact-checking.`);
@@ -467,7 +500,7 @@ Reply with ONLY this JSON, no prose:
 
 	const verdicts: FactVerdict[] = [];
 	for (const claim of claims) {
-		if (options.signal?.aborted) break;
+		if (options.signal?.aborted) throw new Error("Aborted");
 		options.progress(`Checking claim: ${claim.slice(0, 80)}`);
 		try {
 			const check = await core.sourceCheck(
@@ -480,13 +513,18 @@ Reply with ONLY this JSON, no prose:
 				},
 				options.signal,
 			);
-			if (options.signal?.aborted) break;
+			if (options.signal?.aborted) throw new Error("Aborted");
 			if (check.isError) {
 				verdicts.push({ claim, verdict: "check failed", evidence: `the evidence search returned an error: ${textOf(check).slice(0, 200)}` });
 				continue;
 			}
+			// The core formats a nonempty result even when every query came
+			// back empty; passageCount is the truth. Fall back to text only when
+			// the core did not report a count.
+			const details = check.details as { passageCount?: unknown };
+			const passageCount = typeof details.passageCount === "number" ? details.passageCount : undefined;
 			const checkText = textOf(check);
-			if (!checkText.trim()) {
+			if (passageCount === 0 || (passageCount === undefined && !checkText.trim())) {
 				verdicts.push({ claim, verdict: "unverifiable", evidence: "the evidence search returned no passages" });
 				continue;
 			}
